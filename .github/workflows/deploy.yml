@@ -1,0 +1,71 @@
+name: Deploy to DigitalOcean
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  DROPLET_IP: ${{ secrets.DROPLET_IP }}
+  SSH_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+  SSH_USER: root
+
+jobs:
+  test:
+    name: Run Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install test dependencies
+        run: |
+          pip install pytest
+          if [ -f requirements-test.txt ]; then pip install -r requirements-test.txt; fi
+
+      - name: Run tests
+        run: |
+          if [ -d tests ] && [ "$(ls -A tests/*.py 2>/dev/null)" ]; then
+            pytest tests/ -v
+          else
+            echo "No tests found yet — skipping"
+          fi
+
+  deploy:
+    name: Deploy to Droplet
+    needs: test
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Deploy via SSH
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.DROPLET_IP }}
+          username: root
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          script: |
+            # Navigate to project directory
+            cd /opt/multi-modal-recommender-system
+
+            # Pull latest code
+            git pull origin main
+
+            # Build and restart only changed services
+            docker compose build --parallel
+            docker compose up -d --remove-orphans
+
+            # Clean up old images
+            docker image prune -f
+
+            # Health check
+            sleep 10
+            curl -f http://localhost:8000/health || echo "API health check failed — check logs"
+
+            echo "✅ Deployment complete"

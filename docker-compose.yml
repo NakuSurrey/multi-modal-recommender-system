@@ -1,0 +1,261 @@
+# version: "3.8"
+
+# ============================================
+# Multi-Modal Recommender System
+# Docker Compose — All Services
+# ============================================
+
+services:
+
+  # ── Infrastructure ──
+
+  nginx:
+    image: nginx:alpine
+    container_name: mmr-nginx
+    ports:
+      - "80:80"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - mmr-network
+
+  postgres:
+    image: postgres:15-alpine
+    container_name: mmr-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./scripts/init-db.sql:/docker-entrypoint-initdb.d/init-db.sql:ro
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    networks:
+      - mmr-network
+
+  redis:
+    image: redis:7-alpine
+    container_name: mmr-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: [ "CMD", "redis-cli", "ping" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    networks:
+      - mmr-network
+
+  # ── Vector Database ──
+
+  vector-db:
+    image: qdrant/qdrant:latest
+    container_name: mmr-vector-db
+    ports:
+      - "6333:6333"
+    volumes:
+      - qdrantdata:/qdrant/storage
+    # healthcheck:
+    #   # test: ["CMD-SHELL", "curl -f http://localhost:6333/healthz || exit 1"]
+    #   test: [ "CMD-SHELL", "curl -f http://localhost:6333/ || exit 1" ]
+    #   interval: 15s
+    #   timeout: 5s
+    #   retries: 3
+    # healthcheck:
+    #   test: [ "CMD-SHELL", "wget -qO- http://localhost:6333/ || exit 1" ]
+    #   interval: 15s
+    #   timeout: 5s
+    #   retries: 5
+    restart: unless-stopped
+    networks:
+      - mmr-network
+
+  # ── Phase 2: Data Ingestion ──
+
+  ingestion:
+    build:
+      context: ./services/ingestion
+      dockerfile: Dockerfile
+    container_name: mmr-ingestion
+    env_file: .env
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ./data:/app/data
+    restart: "no"
+    networks:
+      - mmr-network
+
+  # ── Phase 3: CV Worker ──
+
+  cv-worker:
+    build:
+      context: ./services/cv-worker
+      dockerfile: Dockerfile
+    container_name: mmr-cv-worker
+    env_file: .env
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - model-cache:/app/models
+    restart: unless-stopped
+    networks:
+      - mmr-network
+
+  # ── Phase 4: NLP Worker ──
+
+  nlp-worker:
+    build:
+      context: ./services/nlp-worker
+      dockerfile: Dockerfile
+    container_name: mmr-nlp-worker
+    env_file: .env
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - model-cache:/app/models
+    restart: unless-stopped
+    networks:
+      - mmr-network
+
+  # ── Phase 5: Knowledge Graph Builder ──
+
+  kg-builder:
+    build:
+      context: ./services/kg-builder
+      dockerfile: Dockerfile
+    container_name: mmr-kg-builder
+    env_file: .env
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+    networks:
+      - mmr-network
+
+  # ── Phase 6: Vector Indexer ──
+
+  vector-indexer:
+    build:
+      context: ./services/vector-indexer
+      dockerfile: Dockerfile
+    container_name: mmr-vector-indexer
+    env_file: .env
+    depends_on:
+      # vector-db:
+      #   condition: service_healthy
+      vector-db:
+        condition: service_started
+      postgres:
+        condition: service_healthy
+    restart: "no"
+    networks:
+      - mmr-network
+
+  # ── Phase 7: API ──
+
+  api:
+    build:
+      context: ./services/api
+      dockerfile: Dockerfile
+    container_name: mmr-api
+    env_file: .env
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      # vector-db:
+      #   condition: service_healthy
+      vector-db:
+        condition: service_started
+    healthcheck:
+      test: [ "CMD-SHELL", "curl -f http://localhost:8000/health || exit 1" ]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped
+    networks:
+      - mmr-network
+
+  # ── Phase 9: Frontend ──
+
+  frontend:
+    build:
+      context: ./services/frontend
+      dockerfile: Dockerfile
+    container_name: mmr-frontend
+    ports:
+      - "3000:3000"
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - mmr-network
+
+  # ── Phase 10: Monitoring ──
+
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: mmr-prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./services/monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheusdata:/prometheus
+    restart: unless-stopped
+    networks:
+      - mmr-network
+
+  grafana:
+    image: grafana/grafana:latest
+    container_name: mmr-grafana
+    ports:
+      - "3001:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD}
+    volumes:
+      - grafanadata:/var/lib/grafana
+    depends_on:
+      - prometheus
+    restart: unless-stopped
+    networks:
+      - mmr-network
+
+# ── Volumes ──
+
+volumes:
+  pgdata:
+  redisdata:
+  qdrantdata:
+  model-cache:
+  prometheusdata:
+  grafanadata:
+
+    # ── Network ──
+
+networks:
+  mmr-network:
+    driver: bridge
+    name: mmr-network
